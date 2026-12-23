@@ -1,0 +1,294 @@
+// ==UserScript==
+// @name         Windrunner
+// @author       PolarDrac
+// @version      1.5-Talc
+// @description  View NOTAMS and UTC time directly from GeoFS!
+// @match        https://www.geo-fs.com/geofs.php*
+// @match        https://geo-fs.com/geofs.php*
+// @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
+// @connect      atis.info
+// @connect      aviationweather.gov
+// @connect      davidmegginson.github.io
+// ==/UserScript==
+
+(function () {
+  'use strict';
+  const WX = 'https://aviationweather.gov/api/data/';
+
+  const getJSON = url => new Promise((resolve, reject) => GM_xmlhttpRequest({
+    method: 'GET', url, timeout: 15000,
+    onload: r => {
+      if (r.status === 204) return resolve([]);
+      try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(new Error(`bad reply ${r.status} from ${new URL(url).host}`)); }
+    },
+    onerror: () => reject(new Error('blocked or offline: ' + new URL(url).host)),
+    ontimeout: () => reject(new Error('timed out: ' + new URL(url).host))
+  }));
+
+  // Pull runway numbers out of ATIS text, split into landing and takeoff
+  function parseAtis(text, type) {
+    const arr = new Set(), dep = new Set();
+    const body = text.toUpperCase().split(/NOTAMS?\b|NOTICE TO (AIR|MIS)/)[0];
+    for (const sentence of body.split(/[.;]/)) {
+      if (/CLSD|CLOSED/.test(sentence)) continue;
+      let mode = type === 'arr' ? 'a' : type === 'dep' ? 'd' : '';
+      const re = /(LANDING AND DEPARTING|LDG AND DEPG|ARR AND DEP\w*)|(DEPG|DEPS?\b|DEPARTING|DEPARTURES?|TAKEOFF)|(LANDING|LNDG|LDG|APP?CHS?|APPROACH\w*|ARRIVALS?|ARRIVING|ILS|VISUAL|RNAV)|(?:RWYS?|RYS?|RUNWAYS?)\s*((?:\d{1,2}\s?[LRC]?\b(?:\s*(?:,|AND|&|\/)\s*)?(?:(?:RWYS?|RY)\s*)?)+)/g;
+      let m;
+      while ((m = re.exec(sentence))) {
+        if (m[1]) mode = 'ad';
+        else if (m[2]) mode = 'd';
+        else if (m[3]) mode = 'a';
+        else for (const r of m[4].match(/\d{1,2}\s?[LRC]?\b/g) || []) {
+          const id = r.replace(/\s/g, '').padStart(/[LRC]$/.test(r) ? 3 : 2, '0');
+          if (mode.includes('a') || !mode) arr.add(id);
+          if (mode.includes('d') || !mode) dep.add(id);
+        }
+      }
+    }
+    return { arr, dep };
+  }
+
+  // No D-ATIS: pick the runway ends that face into the wind
+  function estimate(airport, wdir, wspd) {
+    const ends = (airport.runways || []).flatMap(r => String(r.id).split('/'))
+      .filter(e => /^\d{2}[LRC]?$/.test(e));
+    if (!ends.length || typeof wdir !== 'number' || wspd < 3) return null;
+    const head = e => Math.cos((wdir - parseInt(e, 10) * 10) * Math.PI / 180);
+    const best = Math.max(...ends.map(head));
+    return ends.filter(e => head(e) > best - 0.03);
+  }
+
+  async function nearestByWeather() {
+    const g = unsafeWindow.geofs;
+    const [lat, lon] = g.aircraft.instance.llaLocation;
+    const list = await getJSON(`${WX}metar?bbox=${lat - 1},${lon - 1},${lat + 1},${lon + 1}&format=json`);
+    const dist = s => Math.hypot(s.lat - lat, (s.lon - lon) * Math.cos(lat * Math.PI / 180));
+    list.sort((a, b) => dist(a) - dist(b));
+    return list.length ? list[0].icaoId : null;
+  }
+
+  async function nearestIcao() {
+    const found = await nearestByWeather().catch(e => { console.warn('Windrunner:', e); return null; });
+    if (found) return found;
+    const [lat, lon] = unsafeWindow.geofs.aircraft.instance.llaLocation;
+    const rows = await loadCsv();
+    const id = rows[0].indexOf('airport_ident'), la = rows[0].indexOf('le_latitude_deg'), lo = rows[0].indexOf('le_longitude_deg');
+    let best = null, min = 1; // within about 1 degree
+    for (const row of rows) {
+      if (!/^[A-Z]{4}$/.test(row[id]) || !row[la]) continue;
+      const d = Math.hypot(row[la] - lat, (row[lo] - lon) * Math.cos(lat * Math.PI / 180));
+      if (d < min) { min = d; best = row[id]; }
+    }
+    return best;
+  }
+
+  const panel = document.createElement('div');
+  panel.style.cssText = 'position:fixed;top:12px;left:69%;transform:translateX(-50%) scale(0.9);transform-origin:top center;width:260px;z-index:100000;background:#10243a;color:#fff;font:13px/1.4 sans-serif;padding:10px;border:2px solid #1e90ff;border-radius:45px;padding:16px 22px';
+  panel.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><b>Windrunner <span id="lr-ver">(1.5 Talc)</span></b><button id="lr-min" title="Minimize" >-</button></div><div id="lr-body"><div id="lr-utc" style="margin-top:8px;text-align:center;font:bold 18px monospace"></div><div style="text-align:center;margin-top:4px"><button id="lr-tk">Timekeeper</button><div id="lr-watch" hidden><div id="lr-time" style="font:bold 22px monospace;margin:4px">00:00</div><button id="lr-start">Start</button> <button id="lr-reset">Reset</button></div></div><div style="display:flex;gap:4px;margin-top:8px"><input id="lr-icao" placeholder="ICAO (auto)" maxlength="4" style="width:100px;text-transform:uppercase"><button id="lr-go">Show</button></div><div style="margin-top:6px"><div style="color:#3ee65f">Green Arrows for Takeoff</div><div style="color:#ff6b61">Red Arrows for Landing</div></div><div id="lr-map" style="color:#f2c200"></div><div id="lr-out" style="white-space:pre-wrap;max-height:35vh;overflow:auto;margin-top:8px">Waiting for GeoFS…</div></div>';
+  panel.id = 'wr';
+  const style = document.createElement('style');
+  style.textContent = '#wr button{background:transparent;color:#fff;border:1px solid #fff;border-radius:14px;padding:3px 12px;cursor:pointer}#wr #lr-min{width:28px;height:28px;line-height:1;display:flex;align-items:center;justify-content:center;font:16px/1 Arial,sans-serif;padding:0;border-radius:50%;flex:none}';
+  document.head.appendChild(style);
+  document.body.appendChild(panel);
+  const input = panel.querySelector('#lr-icao'), out = panel.querySelector('#lr-out');
+  const mapStatus = panel.querySelector('#lr-map');
+
+  // Stop GeoFS from treating typing as flight controls
+  ['keydown', 'keyup', 'keypress'].forEach(t => input.addEventListener(t, e => {
+    e.stopPropagation();
+    if (t === 'keydown' && e.key === 'Enter') update();
+  }));
+
+  // Runway end positions (OurAirports), downloaded once
+  let csv;
+  const loadCsv = () => csv || (csv = new Promise((resolve, reject) => GM_xmlhttpRequest({
+    method: 'GET', url: 'https://davidmegginson.github.io/ourairports-data/runways.csv', timeout: 60000,
+    onload: r => r.status === 200 ? resolve(r.responseText.split('\n').map(l => l.replace(/"/g, '').split(','))) : reject(r.status),
+    onerror: reject, ontimeout: reject
+  })).catch(e => { csv = null; throw e; }));
+
+  async function runwayEnds(icao) {
+    const rows = await loadCsv(), head = rows[0];
+    const col = (row, name) => row[head.indexOf(name)];
+    const ends = {};
+    for (const row of rows) {
+      if (col(row, 'airport_ident') !== icao || col(row, 'closed') === '1') continue;
+      const pos = p => [parseFloat(col(row, p + '_latitude_deg')), parseFloat(col(row, p + '_longitude_deg'))];
+      const le = pos('le'), he = pos('he');
+      if ([...le, ...he].some(isNaN)) continue;
+      ends[col(row, 'le_ident')] = [le, he];
+      ends[col(row, 'he_ident')] = [he, le];
+    }
+    return ends;
+  }
+
+  // GeoFS draws its map with Leaflet; find the map object
+  const page = unsafeWindow;
+  let hooked, layer, arrows = [];
+  const viewed = {}; // arrows for every airport viewed, by ICAO code
+  const hook = setInterval(() => {
+    const proto = page.L?.Map?.prototype;
+    if (!proto?.fire) return;
+    clearInterval(hook);
+    const fire = proto.fire;
+    proto.fire = function (...args) {
+      hooked = this; // any pan, zoom or mouse move reveals the map
+      return fire.apply(this, args);
+    };
+  }, 200);
+  const getMap = () => [page.ui?.mapInstance?.apiMap?.map, hooked]
+    .find(m => typeof m?.hasLayer === 'function');
+
+  function drawArrows() {
+    const map = getMap();
+    if (!map || !page.L) {
+      mapStatus.textContent = 'Open the map and drag it to show the arrows.';
+      return;
+    }
+    if (layer) layer.remove();
+    layer = page.L.layerGroup().addTo(map);
+    for (const a of arrows) {
+      const icon = page.L.divIcon({
+        className: '', iconSize: [28, 28], iconAnchor: [14, 14],
+        html: `<svg width="28" height="28" viewBox="0 0 28 28" style="transform:rotate(${a.deg}deg)"><path d="M14 1 L24 15 H18 V27 H10 V15 H4 Z" fill="${a.color}" stroke="#000"/></svg>`
+      });
+      page.L.marker(a.at, { icon, title: a.label, zIndexOffset: 10000 }).addTo(layer);
+    }
+    mapStatus.textContent = '';
+  }
+
+  // Green sits past the departure end, red sits on final approach
+  async function showArrows(icao, takeoff, landing, mine) {
+    const ends = await runwayEnds(icao);
+    if (mine !== run) return;
+    const make = (ids, color, along, word) => ids.filter(id => ends[id]).map(id => {
+      const [[lat1, lon1], [lat2, lon2]] = ends[id];
+      const dx = (lon2 - lon1) * Math.cos(lat1 * Math.PI / 180);
+      return {
+        at: [lat1 + (lat2 - lat1) * along, lon1 + (lon2 - lon1) * along],
+        deg: Math.atan2(dx, lat2 - lat1) * 180 / Math.PI,
+        color, label: `${icao} ${word} ${id}`
+      };
+    });
+    viewed[icao] = [...make(takeoff, '#16c43a', 1.12, 'Takeoff'), ...make(landing, '#e5231b', -0.12, 'Landing')];
+    arrows = Object.values(viewed).flat();
+    drawArrows();
+  }
+
+  // Redraw if the map was opened or rebuilt after loading the data
+  setInterval(() => {
+    if (arrows.length && getMap() && !(layer && getMap().hasLayer(layer))) drawArrows();
+  }, 2000);
+
+  let run = 0;
+  async function update() {
+    const mine = ++run;
+    try {
+      const icao = input.value.trim().toUpperCase() || await nearestIcao();
+      if (!icao) { out.textContent = 'No reporting airport nearby. Type an ICAO code.'; return; }
+      const [atis, metars, airports] = await Promise.all([
+        getJSON(`https://atis.info/api/${icao}`).catch(() => null),
+        getJSON(`${WX}metar?ids=${icao}&format=json`).catch(() => []),
+        getJSON(`${WX}airport?ids=${icao}&format=json`).catch(() => [])
+      ]);
+      if (mine !== run) return;
+
+      const metar = metars[0];
+      const arr = new Set(), dep = new Set();
+      const reports = Array.isArray(atis) ? atis : [];
+      for (const a of reports) {
+        const p = parseAtis(a.datis, a.type);
+        p.arr.forEach(x => arr.add(x));
+        p.dep.forEach(x => dep.add(x));
+      }
+
+      let source = 'Source: real FAA D-ATIS';
+      let land = [...arr].join(', '), takeoff = [...dep].join(', ');
+      if (!arr.size && !dep.size) {
+        const est = metar && airports[0] && estimate(airports[0], metar.wdir, metar.wspd);
+        land = takeoff = est ? est.join(', ') : '';
+        source = est ? 'ESTIMATE from wind (not official)' : 'No runway data (calm/variable wind or unknown airport)';
+      }
+
+      showArrows(icao, takeoff ? takeoff.split(', ') : [], land ? land.split(', ') : [], mine)
+        .catch(e => {
+          mapStatus.textContent = 'Arrows could not load (see Console).';
+          console.error('Firelive map arrows:', e);
+        });
+
+      out.textContent = [
+        icao,
+        `Takeoff: ${takeoff || 'not stated'}`,
+        `Landing: ${land || 'not stated'}`,
+        source,
+        metar ? `\nMETAR: ${metar.rawOb}` : '\nMETAR unavailable',
+        ...reports.map(a => `\nATIS ${a.code} (${a.type}): ${a.datis}`),
+        `\nUpdated ${new Date().toISOString().slice(11, 16)}Z. Sim use only.`
+      ].join('\n');
+    } catch (e) {
+      if (mine === run) out.textContent = `Could not load data (${e.message || e}). Retrying in 2 minutes.`;
+      console.error('Windrunner:', e);
+    }
+  }
+
+  panel.querySelector('#lr-go').onclick = update;
+
+  // UTC clock and stopwatch
+  const $ = id => panel.querySelector(id);
+  let startedAt = null, saved = 0;
+  const elapsed = () => saved + (startedAt === null ? 0 : Date.now() - startedAt);
+  setInterval(() => {
+    $('#lr-utc').textContent = new Date().toISOString().slice(11, 19) + ' UTC';
+    const t = Math.floor(elapsed() / 100), h = Math.floor(t / 36000);
+    const pad = n => String(n).padStart(2, '0');
+    $('#lr-time').textContent = `${h ? h + ':' : ''}${pad(Math.floor(t / 600) % 60)}:${pad(Math.floor(t / 10) % 60)}`;
+  }, 100);
+  $('#lr-tk').onclick = e => { $('#lr-watch').hidden = !$('#lr-watch').hidden; e.target.blur(); };
+  $('#lr-start').onclick = e => {
+    if (startedAt === null) startedAt = Date.now();
+    else { saved = elapsed(); startedAt = null; }
+    e.target.textContent = startedAt === null ? 'Start' : 'Pause';
+    e.target.blur();
+  };
+  $('#lr-reset').onclick = e => {
+    saved = 0; startedAt = null;
+    $('#lr-start').textContent = 'Start';
+    e.target.blur();
+  };
+  panel.querySelector('#lr-min').onclick = e => {
+    const body = panel.querySelector('#lr-body');
+    const min = !body.hidden;
+    body.hidden = min;
+    panel.querySelector('#lr-ver').hidden = min;
+    panel.style.opacity = min ? '0.4' : '1';
+    // minimized: same size as GeoFS's Autopilot and Pushback buttons
+    Object.assign(panel.style, {
+      boxSizing: min ? 'border-box' : 'content-box',
+      width: min ? '116px' : '260px',
+      display: min ? 'flex' : 'block',
+      alignItems: 'center',
+      justifyContent: 'center',
+      lineHeight: min ? '1' : '1.4',
+      height: min ? '28px' : 'auto',
+      padding: min ? '0 4px' : '16px 22px',
+      top: min ? '3px' : '12px',
+      fontSize: '13px',
+      transform: `translateX(-50%) scale(${min ? 1 : 0.9})`
+    });
+    e.target.style.width = e.target.style.height = min ? '18px' : '28px';
+    e.target.parentElement.style.gap = min ? '6px' : '8px';
+    e.target.parentElement.style.justifyContent = min ? 'center' : 'space-between';
+    e.target.textContent = min ? '+' : '-';
+    e.target.title = min ? 'Maximize' : 'Minimize';
+    e.target.blur();
+  };
+
+  const wait = setInterval(() => {
+    if (unsafeWindow.geofs?.aircraft?.instance?.llaLocation) {
+      clearInterval(wait);
+      update();
+      setInterval(update, 120000);
+    }
+  }, 1000);
+})();
